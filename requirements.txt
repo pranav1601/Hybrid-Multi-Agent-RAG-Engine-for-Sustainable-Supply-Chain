@@ -1,0 +1,38 @@
+# Core dependencies
+selenium==4.16.0
+webdriver-manager==4.0.1
+neo4j==5.15.0
+pandas==2.1.4
+numpy==1.26.2
+faiss-cpu==1.7.4
+python-dotenv==1.0.0
+
+# LlamaIndex and related
+llama-index==0.10.20
+llama-cloud==0.0.5
+llama-index-core==0.10.20
+llama-index-embeddings-openai==0.1.7
+llama-index-llms-openai==0.1.16
+llama-index-graph-stores-neo4j==0.1.3
+
+# OpenAI
+openai==1.9.0
+
+# FastAPI and related
+fastapi==0.109.0
+uvicorn==0.25.0
+
+# ML and NLP
+sentence-transformers==2.2.2
+scikit-learn==1.3.2
+
+# Utilities
+requests==2.31.0
+beautifulsoup4==4.12.2
+tqdm==4.66.1
+
+# Development dependencies
+pytest==7.4.3
+black==23.12.1
+flake8==6.1.0
+isort==5.13.2
