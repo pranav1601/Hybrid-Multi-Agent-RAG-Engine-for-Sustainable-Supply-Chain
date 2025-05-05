@@ -3,6 +3,7 @@ import logging
 import os
 import faiss
 import numpy as np
+import json
 from neo4j import GraphDatabase
 from sentence_transformers import SentenceTransformer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -48,9 +49,9 @@ def load_faiss_index(faiss_file, metadata_file):
         if os.path.exists(faiss_file) and os.path.exists(metadata_file):
             faiss_index = faiss.read_index(faiss_file)
             with open(metadata_file, "rb") as f:
-                metadata = pickle.load(f)  # Load stored document metadata
+                metadata = pickle.load(f)
             logger.info(f"Loaded FAISS index from {faiss_file}")
-            return (faiss_index, metadata)  # Return as tuple to match load_kg.py structure
+            return (faiss_index, metadata)
         else:
             logger.warning(f"FAISS index {faiss_file} or metadata {metadata_file} not found")
             return None
@@ -74,13 +75,11 @@ def load_bm25_index(filename):
 
 knowledge_graphs = {}
 
-# Try to load additional knowledge graphs
+# Load knowledge graphs from saved files
 try:
     from load_kg import load_all_knowledge_graphs
-    # Merge with existing knowledge graphs
     new_kgs = load_all_knowledge_graphs()
     if new_kgs:
-        # Convert any integer keys to strings for consistency
         new_kgs_str_keys = {str(k): v for k, v in new_kgs.items()}
         knowledge_graphs.update(new_kgs_str_keys)
         logger.info(f"Updated knowledge graphs dictionary with {len(new_kgs)} new KGs")
@@ -104,6 +103,34 @@ class FinancialAgent:
             has_bm25 = kg_data.get("bm25_index") is not None 
             logger.info(f"KG {kg_id}: Vector Index: {has_vector}, FAISS Index: {has_faiss}, BM25 Index: {has_bm25}, Title: {kg_data.get('title', 'Unknown')}")
 
+    def extract_entities_and_attributes(self, user_query):
+        """Extract main entities and their attributes from the user query."""
+        extraction_prompt = f"""
+        Analyze this query and extract:
+        Query: {user_query}
+        
+        1. Main entities (concepts, organizations, standards, regulations)
+        2. Attributes being asked about (requirements, criteria, processes, etc.)
+        
+        Return only in this format:
+        Main entities: entity1, entity2, ...
+        Attributes: attribute1, attribute2, ...
+        """
+        
+        response = self.llm.complete(extraction_prompt).text.strip()
+        
+        # Parse the response
+        entities = []
+        attributes = []
+        
+        for line in response.split('\n'):
+            if line.startswith('Main entities:'):
+                entities = [e.strip() for e in line.replace('Main entities:', '').split(',') if e.strip()]
+            elif line.startswith('Attributes:'):
+                attributes = [a.strip() for a in line.replace('Attributes:', '').split(',') if a.strip()]
+        
+        return entities, attributes
+
     def get_query_embedding(self, query):
         """Generates an embedding for the user query."""
         try:
@@ -111,8 +138,7 @@ class FinancialAgent:
             return np.array([embedding]).astype("float32")
         except Exception as e:
             logger.error(f"Error generating query embedding: {e}")
-            # Return zeros as fallback
-            return np.zeros((1, 1536)).astype("float32")  # Assuming 1536-dim embeddings
+            return np.zeros((1, 1536)).astype("float32")
 
     def find_relevant_kg(self, user_query):
         """Finds the most relevant knowledge graph using FAISS or VectorStoreIndex."""
@@ -130,8 +156,8 @@ class FinancialAgent:
                 faiss_tuple = kg_data.get("faiss_index")
                 if faiss_tuple and isinstance(faiss_tuple, tuple) and len(faiss_tuple) == 2:
                     faiss_index, metadata = faiss_tuple
-                    distances, indices = faiss_index.search(query_embedding, 1)  # Find the closest match
-                    score = -distances[0][0]  # Convert L2 distance to a similarity score
+                    distances, indices = faiss_index.search(query_embedding, 1)
+                    score = -distances[0][0]
                     scores.append(score)
                     logger.info(f"KG {kg_id} - FAISS Score: {score}")
                 
@@ -148,13 +174,11 @@ class FinancialAgent:
                 if kg_data.get("bm25_index"):
                     bm25_results = kg_data["bm25_index"].search(user_query, k=1)
                     score = bm25_results[0][1] if bm25_results else 0
-                    # Normalize BM25 score to be similar to vector scores (which are typically between 0 and 1)
-                    # This ensures fair comparison between different scoring mechanisms
-                    normalized_score = score / 10 if score > 0 else 0  # Assuming most BM25 scores are under 10
+                    normalized_score = score / 10 if score > 0 else 0
                     scores.append(normalized_score)
                     logger.info(f"KG {kg_id} - BM25 Score: {score} (Normalized: {normalized_score})")
                 
-                # Calculate the combined score (average of available scores)
+                # Calculate the combined score
                 if scores:
                     combined_score = sum(scores) / len(scores)
                     logger.info(f"KG {kg_id} - Combined Score: {combined_score}")
@@ -175,7 +199,7 @@ class FinancialAgent:
         return best_match
 
     def query_kg(self, kg_id, user_query):
-        """Retrieves the best answer from the selected knowledge graph using FAISS + Neo4j + Retriever + BM25."""
+        """Retrieves the best answer from the selected knowledge graph using enhanced entity-attribute queries."""
         results = {}
         logger.info(f"Querying KG {kg_id} with: {user_query}")
         
@@ -193,11 +217,10 @@ class FinancialAgent:
             faiss_tuple = kg_data.get("faiss_index")
             if faiss_tuple and isinstance(faiss_tuple, tuple) and len(faiss_tuple) == 2:
                 faiss_index, metadata = faiss_tuple
-                # Step 1: FAISS retrieves closest document embeddings
-                distances, indices = faiss_index.search(query_embedding, 3)  # Get top 3 matches
-                faiss_results = [metadata[idx].text for idx in indices[0] if idx < len(metadata)]  # Retrieve actual text
+                distances, indices = faiss_index.search(query_embedding, 3)
+                faiss_results = [metadata[idx].text for idx in indices[0] if idx < len(metadata)]
                 logger.info(f"FAISS retrieved {len(faiss_results)} relevant results.")
-                # Use FAISS results to create a refined query
+                
                 refined_query = "\n".join(faiss_results)
                 retriever = kg_data["vector_index"].as_retriever(similarity_top_k=3)
                 query_engine = RetrieverQueryEngine(retriever)
@@ -222,11 +245,9 @@ class FinancialAgent:
                 bm25_results = kg_data["bm25_index"].search(user_query, k=3)
                 bm25_texts = [result[0] for result in bm25_results]
                 
-                # Use the BM25 results to enhance the query
                 if bm25_texts:
                     bm25_context = "\n\n".join(bm25_texts)
                     
-                    # If vector index is available, use it to get a response based on BM25 context
                     if kg_data.get("vector_index"):
                         bm25_enhanced_query = f"{user_query}\n\nContext:\n{bm25_context}"
                         retriever = kg_data["vector_index"].as_retriever(similarity_top_k=3)
@@ -234,7 +255,6 @@ class FinancialAgent:
                         bm25_response = query_engine.query(bm25_enhanced_query)
                         results['bm25'] = bm25_response.response if bm25_response else "No relevant information found."
                     else:
-                        # If no vector index, just provide the BM25 results directly
                         results['bm25'] = bm25_context
                 else:
                     results['bm25'] = "No relevant information found with BM25."
@@ -243,57 +263,26 @@ class FinancialAgent:
                 results['bm25'] = "No BM25 index available for this knowledge graph."
             
             # Calculate similarity scores
-            # FAISS score
             faiss_response_text = results.get('faiss', "")
             faiss_embedding = self.get_query_embedding(faiss_response_text) if faiss_response_text else np.zeros_like(query_embedding)
             faiss_similarity_score = cosine_similarity(query_embedding, faiss_embedding)[0][0]
             results['faiss_similarity_score'] = float(faiss_similarity_score)
             
-            # Vector index score
             vector_response_text = results.get('vector_index', "")
             vector_embedding = self.get_query_embedding(vector_response_text) if vector_response_text else np.zeros_like(query_embedding)
             vector_similarity_score = cosine_similarity(query_embedding, vector_embedding)[0][0]
             results['vector_index_similarity_score'] = float(vector_similarity_score)
             
-            # BM25 score
             bm25_response_text = results.get('bm25', "")
             bm25_embedding = self.get_query_embedding(bm25_response_text) if bm25_response_text else np.zeros_like(query_embedding)
             bm25_similarity_score = cosine_similarity(query_embedding, bm25_embedding)[0][0]
             results['bm25_similarity_score'] = float(bm25_similarity_score)
             
-            # Add graph-based retrieval using Neo4j
-            # Extract key entities from the query
-            extraction_prompt = f"""
-            Analyze this query and extract:
-            Query: {user_query}
-
-            Translate the query to English and then perform the below steps.
+            # Enhanced graph-based retrieval using entities and attributes
+            entities, attributes = self.extract_entities_and_attributes(user_query)
+            logger.info(f"Extracted entities: {entities}")
+            logger.info(f"Extracted attributes: {attributes}")
             
-            1. Main entities (concepts, organizations, standards, regulations)
-            2. Attributes being asked about (requirements, criteria, processes, etc.)
-            
-            Make sure to also include any necessary synonyms. also add the stem words. For example if it is requirements, you can add requirement, require and need. Add any more appropriate synonyms and stem words of them.
-            Return only in this format:
-            Main entities: entity1, entity2, ...
-            Attributes: attribute1, attribute2, ...
-            """
-            
-            response = self.llm.complete(extraction_prompt).text.strip()
-            
-            # Parse the response
-            entities = []
-            attributes = []
-            
-            for line in response.split('\n'):
-                if line.startswith('Main entities:'):
-                    entities = [e.strip() for e in line.replace('Main entities:', '').split(',')]
-                elif line.startswith('Attributes:'):
-                    attributes = [a.strip() for a in line.replace('Attributes:', '').split(',')]
-            # Connect to Neo4j for graph-based retrieval (your existing code)
-            print(f"Extracted entities: {entities}")
-            print(f"Extracted attributes: {attributes}")
-
-            # Connect to Neo4j for graph-based retrieval 
             with self.driver.session() as session:
                 cypher_results = []
                 
@@ -302,27 +291,65 @@ class FinancialAgent:
                     if not entity:
                         continue
                         
-                    # For each entity, try to find nodes that also match attributes
                     for attribute in attributes:
                         if not attribute:
                             continue
                             
-                        # Search for nodes with properties containing both entity and attribute
-                        query = """
-                        MATCH (n)
-                        WHERE (n.filename CONTAINS $entity OR n.resource_title CONTAINS $entity OR n.text CONTAINS $entity)
-                        AND (n.filename CONTAINS $attribute OR n.resource_title CONTAINS $attribute OR n.text CONTAINS $attribute)
-                        RETURN n, labels(n) as types
+                        # Query 1: Find documents containing both entity and attribute
+                        query1 = """
+                        MATCH (d:Document)
+                        WHERE (d.text CONTAINS $entity OR d.resource_title CONTAINS $entity)
+                          AND (d.text CONTAINS $attribute OR d.topic CONTAINS $attribute)
+                        RETURN d, labels(d) as types
                         LIMIT 3
                         """
-                        node_results = session.run(query, {"entity": entity, "attribute": attribute})
-                        for record in node_results:
-                            cypher_results.append({
-                                "node": record["n"],
-                                "types": record["types"],
-                                "matched_entity": entity,
-                                "matched_attribute": attribute
-                            })
+                        
+                        # Query 2: Find explicit entity-attribute relationships
+                        query2 = """
+                        MATCH (e:Entity)-[:HAS_ATTRIBUTE]->(a:Attribute)-[:HAS_TEXT]->(t:TextSegment)
+                        WHERE e.name CONTAINS $entity AND a.name CONTAINS $attribute
+                        RETURN t.content as text
+                        LIMIT 3
+                        """
+                        
+                        # Query 3: Find documents with entity connected to attribute
+                        query3 = """
+                        MATCH (d:Document)-[:CONTAINS]->(e:Entity)-[:HAS_ATTRIBUTE]->(a:Attribute)
+                        WHERE e.name CONTAINS $entity AND a.name CONTAINS $attribute
+                        RETURN d, e, a
+                        LIMIT 3
+                        """
+                        
+                        # Execute all three queries
+                        for query, result_type in [(query1, "doc"), (query2, "text"), (query3, "relationship")]:
+                            try:
+                                node_results = session.run(query, {"entity": entity, "attribute": attribute})
+                                for record in node_results:
+                                    if result_type == "doc":
+                                        cypher_results.append({
+                                            "type": "document",
+                                            "content": record["d"].get("text", ""),
+                                            "title": record["d"].get("resource_title", ""),
+                                            "matched_entity": entity,
+                                            "matched_attribute": attribute
+                                        })
+                                    elif result_type == "text":
+                                        cypher_results.append({
+                                            "type": "text_segment",
+                                            "content": record["text"],
+                                            "matched_entity": entity,
+                                            "matched_attribute": attribute
+                                        })
+                                    elif result_type == "relationship":
+                                        cypher_results.append({
+                                            "type": "relationship",
+                                            "document": record["d"].get("text", ""),
+                                            "entity": record["e"].get("name", ""),
+                                            "attribute": record["a"].get("name", ""),
+                                            "attribute_desc": record["a"].get("description", "")
+                                        })
+                            except Exception as query_error:
+                                logger.error(f"Error executing query: {query_error}")
                 
                 # If we didn't find matches with both entity and attribute, fall back to just entities
                 if not cypher_results:
@@ -331,42 +358,37 @@ class FinancialAgent:
                             continue
                             
                         query = """
-                        MATCH (n)
-                        WHERE n.filename CONTAINS $entity OR n.resource_title CONTAINS $entity OR n.text CONTAINS $entity
-                        RETURN n, labels(n) as types
+                        MATCH (d:Document)
+                        WHERE d.filename CONTAINS $entity OR d.resource_title CONTAINS $entity OR d.text CONTAINS $entity
+                        RETURN d, labels(d) as types
                         LIMIT 5
                         """
                         node_results = session.run(query, {"entity": entity})
                         for record in node_results:
                             cypher_results.append({
-                                "node": record["n"],
-                                "types": record["types"],
+                                "type": "document",
+                                "content": record["d"].get("text", ""),
+                                "title": record["d"].get("resource_title", ""),
                                 "matched_entity": entity
                             })
-                # 2. For each starting node, explore its neighborhood
-                neighborhood_results = []
-                for result in cypher_results[:3]:  # Limit to top 3 starting points
-                    node_id = result["node"].id
-                    
-                    # Extract 2-hop neighborhood
-                    query = """
-                    MATCH path = (start)-[r1]-(n1)-[r2]-(n2)
-                    WHERE id(start) = $node_id
-                    RETURN path
-                    LIMIT 10
-                    """
-                    paths = session.run(query, {"node_id": node_id})
-                    
-                    # Process and extract text from the paths
-                    for record in paths:
-                        path = record["path"]
-                        # Extract relevant text from nodes in the path
-                        path_text = "\n".join([node.get("filename", "") and node.get("resource_title", "") and node.get("text", "") 
-                                            for node in path.nodes])
-                        neighborhood_results.append(path_text)
+                
+                # Process and structure graph results
+                structured_graph_results = []
+                for result in cypher_results:
+                    if result["type"] == "document":
+                        text = f"Document: {result['title']}\n{result['content']}"
+                        if "matched_attribute" in result:
+                            text += f"\nMatched entity: {result['matched_entity']}, attribute: {result['matched_attribute']}"
+                        structured_graph_results.append(text)
+                    elif result["type"] == "text_segment":
+                        text = f"Text segment about {result['matched_entity']} - {result['matched_attribute']}:\n{result['content']}"
+                        structured_graph_results.append(text)
+                    elif result["type"] == "relationship":
+                        text = f"Entity '{result['entity']}' has attribute '{result['attribute']}' ({result['attribute_desc']})\nFrom document: {result['document'][:200]}..."
+                        structured_graph_results.append(text)
                 
                 # Add graph results to overall results
-                results['graph_results'] = "\n\n".join(list(set(neighborhood_results)))
+                results['graph_results'] = "\n\n".join(list(set(structured_graph_results)))
                 
                 # Calculate similarity score for graph results
                 graph_text = results.get('graph_results', "")
@@ -379,8 +401,12 @@ class FinancialAgent:
             
             # Enhanced LLM prompt including all retrieval methods
             llm_prompt = f"""
-            You are an AI assistant helping to decide the best response to a user query.
+            You are an AI assistant helping to answer a user query about entities and their attributes.
+            
             - **User Query:** {user_query}
+            - **Extracted Entities:** {', '.join(entities)}
+            - **Extracted Attributes:** {', '.join(attributes)}
+            
             - **BM25 Response:** {results.get('bm25', '')}
             - **FAISS Response:** {results.get('faiss', '')}
             - **VectorStoreIndex Response:** {results.get('vector_index', '')}
@@ -394,9 +420,9 @@ class FinancialAgent:
             Graph Score: {results.get('graph_similarity_score', 0)}
             
             Create a comprehensive answer using the most relevant information from all sources.
-            Give preference to information that appears in multiple retrieval methods, and prioritize factual statements that can be verified. Be as detailed as possible.
-            Return in markdown format in way such that it works correctly when I simply copy paste the output. 
-            Translate to the language in which {user_query} is.
+            Give preference to information that appears in multiple retrieval methods, and prioritize factual statements that can be verified.
+            Focus specifically on answering about the attributes ({', '.join(attributes)}) of the entities ({', '.join(entities)}).
+            Be as detailed as possible.
             """
             
             best_response = self.llm.complete(llm_prompt).text.strip()

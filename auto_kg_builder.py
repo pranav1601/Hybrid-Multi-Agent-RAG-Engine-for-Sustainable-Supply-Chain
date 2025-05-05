@@ -5,6 +5,7 @@ import os
 import pickle
 import faiss
 import numpy as np
+import json
 from datetime import datetime
 from neo4j import GraphDatabase
 from dotenv import load_dotenv
@@ -42,16 +43,47 @@ embed_model = OpenAIEmbedding(model="text-embedding-3-small")
 Settings.llm = llm
 Settings.embed_model = embed_model
 
+
+class AttributeRelationshipExtractor:
+    """Custom extractor for entity-attribute relationships."""
+    
+    def extract(self, documents):
+        """Extract relationships between entities and their attributes."""
+        from llama_index.core.schema import TextNode, NodeRelationship, ObjectType
+        
+        relationships = []
+        for doc in documents:
+            # Get attributes from metadata
+            attributes = doc.metadata.get("attributes", "").split(",")
+            attributes = [attr.strip() for attr in attributes if attr.strip()]
+            
+            if attributes:
+                # Create explicit relationships for each attribute
+                for attribute in attributes:
+                    source_node = TextNode(
+                        text=doc.text,
+                        id_=str(hash(doc.text))[:10]
+                    )
+                    
+                    target_node = TextNode(
+                        text=f"Attribute: {attribute}",
+                        id_=str(hash(f"Attribute: {attribute}"))[:10]
+                    )
+                    
+                    # Create relationship
+                    source_node.relationships[NodeRelationship.HAS_ATTRIBUTE] = target_node
+                    relationships.append({
+                        "source": source_node,
+                        "target": target_node,
+                        "relationship": "HAS_ATTRIBUTE"
+                    })
+        
+        return relationships
+
+
 class GRIKnowledgeGraphBuilder:
     def __init__(self, pdf_path, resource_title, category="GRIStandards"):
-        """
-        Initialize the knowledge graph builder for GRI resources.
-        
-        Args:
-            pdf_path (str): Path to the PDF file
-            resource_title (str): Title of the resource (used for naming the KG)
-            category (str): Category of the resource (default: GRIStandards)
-        """
+        """Initialize the knowledge graph builder for GRI resources."""
         self.pdf_path = pdf_path
         self.resource_title = resource_title
         self.category = category
@@ -61,16 +93,15 @@ class GRIKnowledgeGraphBuilder:
         
         # Set up Neo4j graph store
         try:
-            # Try with scope parameter (newer versions of LlamaIndex)
             self.graph_store = Neo4jPGStore(
                 username=NEO4J_USER, 
                 password=NEO4J_PASSWORD, 
                 url=NEO4J_URI,
-                scope=f"GRI_{self.kg_id}"  # Use scoped graph to separate different resources
+                scope=f"GRI_{self.kg_id}"
             )
         except Exception as e:
             logger.warning(f"Neo4j connection with scope parameter failed: {e}")
-            # Fallback to without scope parameter (older versions)
+            # Fallback to without scope parameter
             try:
                 self.graph_store = Neo4jPGStore(
                     username=NEO4J_USER, 
@@ -81,6 +112,7 @@ class GRIKnowledgeGraphBuilder:
             except Exception as e2:
                 logger.error(f"Neo4j connection failed: {e2}")
                 raise
+                
         self.output_dir = "kg_indices"
         # Initialize indices
         self.vector_index = None
@@ -90,18 +122,18 @@ class GRIKnowledgeGraphBuilder:
         self.embedding_dim = 1536  # OpenAI embedding dimension
         
         # Set file paths for storing indices
-        
         os.makedirs(self.output_dir, exist_ok=True)
         self.index_file = os.path.join(self.output_dir, f"GRI_{self.kg_id}.faiss")
         self.vector_index_file = os.path.join(self.output_dir, f"GRI_{self.kg_id}_vector_index.pkl")
         self.metadata_file = os.path.join(self.output_dir, f"GRI_{self.kg_id}_metadata.pkl")
         
+        # Initialize Neo4j driver
+        self.driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
+    
     def parse_pdf_with_new_loop(self):
         """Non-async wrapper for parse_pdf to handle event loop properly"""
         try:
             logger.info(f"Parsing PDF: {self.pdf_path}")
-            # Create a new event loop for LlamaParse
-            import asyncio
             
             async def _parse_pdf():
                 parser = LlamaParse(result_type="markdown")
@@ -118,50 +150,284 @@ class GRIKnowledgeGraphBuilder:
         except Exception as e:
             logger.error(f"Error parsing PDF: {e}")
             raise
-
-    async def parse_pdf(self):
-        """Extracts structured knowledge from a PDF using LlamaParse."""
-        logger.info(f"Parsing PDF: {self.pdf_path}")
-        try:
-            parser = LlamaParse(result_type="markdown")
-            docs = await parser.aload_data([self.pdf_path])
-            logger.info(f"Successfully parsed PDF into {len(docs)} documents")
-            return docs
-        except Exception as e:
-            logger.error(f"Error parsing PDF: {e}")
-            raise
-
-    def split_documents(self, docs):
-        """Splits documents into smaller sections for better KG creation."""
-        logger.info("Splitting documents into smaller sections")
-        sub_docs = []
+    
+    def semantic_chunk_documents(self, docs):
+        """Split documents into meaningful semantic units that preserve entity-attribute relationships."""
+        semantic_chunks = []
+        
         for doc in docs:
-            doc_chunks = doc.text.split("\n---\n")
-            for i, doc_chunk in enumerate(doc_chunks):
-                sub_doc = Document(
-                    text=doc_chunk, 
-                    metadata={
-                        "page_number": i + 1, 
-                        "resource_title": self.resource_title,
-                        "category": self.category,
-                        "filename": os.path.basename(self.pdf_path)
+            chunking_prompt = f"""
+            Analyze this document and identify natural breakpoints where the text transitions between:
+            1. Different GRI standards or requirements
+            2. Different sections of the same standard
+            3. Different topics or themes
+            
+            Return ONLY a valid JSON object without any additional text or explanation. The JSON should have this exact structure:
+            {{
+                "breakpoints": [
+                    {{
+                        "position": 500,
+                        "topic": "Introduction",
+                        "attributes": ["overview", "scope"]
+                    }},
+                    {{
+                        "position": 1200,
+                        "topic": "Requirements",
+                        "attributes": ["disclosure", "reporting"]
+                    }}
+                ]
+            }}
+            
+            Each position should be the character index where a new section begins.
+            Only return the JSON object, nothing else.
+            
+            Text (first 3000 characters for analysis): {doc.text[:3000]}
+            """
+            
+            try:
+                response = llm.complete(chunking_prompt).text.strip()
+                logger.debug(f"Raw chunking response: {response}")
+                
+                # Try to extract JSON from the response
+                try:
+                    # First try direct JSON parsing
+                    breakpoints_data = json.loads(response)
+                except json.JSONDecodeError:
+                    # If that fails, try to find JSON in the response
+                    import re
+                    json_match = re.search(r'\{[\s\S]*\}', response)
+                    if json_match:
+                        json_str = json_match.group(0)
+                        try:
+                            breakpoints_data = json.loads(json_str)
+                        except json.JSONDecodeError:
+                            logger.error(f"Could not parse extracted JSON: {json_str}")
+                            breakpoints_data = {"breakpoints": []}
+                    else:
+                        logger.error(f"No JSON found in response: {response}")
+                        breakpoints_data = {"breakpoints": []}
+                
+                breakpoints = breakpoints_data.get("breakpoints", [])
+                
+                # Split document at the identified breakpoints
+                text = doc.text
+                chunk_start = 0
+                
+                for i, bp in enumerate(breakpoints):
+                    chunk_end = bp["position"] if i < len(breakpoints) - 1 else len(text)
+                    chunk_text = text[chunk_start:chunk_end].strip()
+                    
+                    if chunk_text:
+                        # Create enhanced metadata for the chunk
+                        chunk_metadata = {
+                            "page_number": doc.metadata.get("page_number", 0),
+                            "chunk_number": i,
+                            "resource_title": self.resource_title,
+                            "category": self.category,
+                            "filename": os.path.basename(self.pdf_path),
+                            "topic": bp.get("topic", "Unknown"),
+                            "attributes": bp.get("attributes", [])
+                        }
+                        
+                        semantic_chunks.append(Document(
+                            text=chunk_text,
+                            metadata=chunk_metadata
+                        ))
+                    
+                    chunk_start = chunk_end
+                
+                # Add remaining text as final chunk
+                if chunk_start < len(text):
+                    remaining_text = text[chunk_start:].strip()
+                    if remaining_text:
+                        semantic_chunks.append(Document(
+                            text=remaining_text,
+                            metadata={
+                                "page_number": doc.metadata.get("page_number", 0),
+                                "chunk_number": len(breakpoints),
+                                "resource_title": self.resource_title,
+                                "category": self.category,
+                                "filename": os.path.basename(self.pdf_path),
+                                "topic": "Various",
+                                "attributes": []
+                            }
+                        ))
+                        
+            except Exception as e:
+                logger.error(f"Error in semantic chunking: {e}")
+                # Fallback to paragraph-based chunking
+                paragraphs = [p for p in doc.text.split("\n\n") if p.strip()]
+                for i, para in enumerate(paragraphs):
+                    semantic_chunks.append(Document(
+                        text=para,
+                        metadata={
+                            "page_number": doc.metadata.get("page_number", 0),
+                            "chunk_number": i,
+                            "resource_title": self.resource_title,
+                            "category": self.category,
+                            "filename": os.path.basename(self.pdf_path)
+                        }
+                    ))
+        
+        return semantic_chunks
+    
+    def preprocess_text_for_entity_attributes(self, documents):
+        """Preprocess documents to identify and tag entity-attribute relationships."""
+        processed_docs = []
+        
+        for doc in documents:
+            extraction_prompt = f"""
+            Analyze this text about GRI Standards.
+            
+            1. Identify key entities (standards, concepts, principles)
+            2. For each entity, identify any requirements, criteria, or attributes mentioned
+            
+            Return the entity-attribute relationships in this JSON format:
+            {{
+                "entities": [
+                    {{
+                        "name": "Entity name",
+                        "type": "standard|concept|principle|requirement",
+                        "attributes": [
+                            {{"name": "attribute1", "description": "brief description"}}
+                        ]
+                    }}
+                ]
+            }}
+            
+            Text: {doc.text[:3000]}
+            """
+            
+            try:
+                extraction_result = llm.complete(extraction_prompt).text.strip()
+                logger.debug(f"Raw extraction response: {extraction_result}")
+                
+                # Try to parse the JSON response
+                try:
+                    extracted_data = json.loads(extraction_result)
+                except json.JSONDecodeError:
+                    # Try to find JSON in the response
+                    import re
+                    json_match = re.search(r'\{[\s\S]*\}', extraction_result)
+                    if json_match:
+                        json_str = json_match.group(0)
+                        try:
+                            extracted_data = json.loads(json_str)
+                        except json.JSONDecodeError:
+                            logger.error(f"Could not parse extracted JSON: {json_str}")
+                            extracted_data = {"entities": []}
+                    else:
+                        logger.error(f"No JSON found in extraction response: {extraction_result}")
+                        extracted_data = {"entities": []}
+                
+                # Store the structured extraction in metadata
+                doc.metadata["entity_attribute_extraction"] = extracted_data
+                
+                # Create attribute list for document metadata
+                all_attributes = []
+                for entity in extracted_data.get("entities", []):
+                    for attr in entity.get("attributes", []):
+                        all_attributes.append(attr["name"])
+                
+                doc.metadata["attributes"] = ", ".join(all_attributes)
+                
+                processed_docs.append(doc)
+                
+            except Exception as e:
+                logger.error(f"Error in entity-attribute preprocessing: {e}")
+                processed_docs.append(doc)  # Use original if processing fails
+        
+        return processed_docs
+    
+    def create_enhanced_text_schema(self, docs):
+        """Create a Neo4j schema that better represents text segments with entity-attribute relationships."""
+        with self.driver.session() as session:
+            for doc in docs:
+                # Create document node
+                doc_id = str(hash(doc.text))[:10]
+                session.run(
+                    """
+                    CREATE (d:Document {
+                        id: $id, 
+                        text: $text, 
+                        resource_title: $title,
+                        resource_id: $resource_id,
+                        topic: $topic
+                    })
+                    """,
+                    {
+                        "id": doc_id,
+                        "text": doc.text[:1000],  # Limit size
+                        "title": self.resource_title,
+                        "resource_id": self.kg_id,
+                        "topic": doc.metadata.get("topic", "Unknown")
                     }
                 )
-                sub_docs.append(sub_doc)
-        
-        logger.info(f"Created {len(sub_docs)} document chunks")
-        return sub_docs
-
+                
+                # Extract entity-attribute data from metadata
+                extraction_data = doc.metadata.get("entity_attribute_extraction", {})
+                
+                # Process entities and attributes
+                for entity_data in extraction_data.get("entities", []):
+                    entity_name = entity_data["name"]
+                    entity_type = entity_data.get("type", "concept")
+                    
+                    # Create entity node
+                    session.run(
+                        """
+                        MATCH (d:Document {id: $doc_id})
+                        MERGE (e:Entity {name: $name})
+                        ON CREATE SET e.type = $type
+                        CREATE (d)-[:CONTAINS]->(e)
+                        """,
+                        {
+                            "doc_id": doc_id,
+                            "name": entity_name,
+                            "type": entity_type
+                        }
+                    )
+                    
+                    # Process attributes
+                    for attr in entity_data.get("attributes", []):
+                        attr_name = attr["name"]
+                        attr_desc = attr.get("description", "")
+                        
+                        # Create attribute node and relationships
+                        session.run(
+                            """
+                            MATCH (e:Entity {name: $entity_name})
+                            MERGE (a:Attribute {name: $attr_name})
+                            ON CREATE SET a.description = $desc
+                            CREATE (e)-[:HAS_ATTRIBUTE]->(a)
+                            WITH e, a
+                            CREATE (t:TextSegment {
+                                content: $content,
+                                entity_name: $entity_name,
+                                attribute_name: $attr_name
+                            })
+                            CREATE (a)-[:HAS_TEXT]->(t)
+                            """,
+                            {
+                                "entity_name": entity_name,
+                                "attr_name": attr_name,
+                                "desc": attr_desc,
+                                "content": f"The '{attr_name}' of '{entity_name}': {attr_desc}"
+                            }
+                        )
+    
     def create_knowledge_graph(self, sub_docs):
-        """Creates a knowledge graph in Neo4j using PropertyGraphIndex."""
+        """Creates a knowledge graph in Neo4j using PropertyGraphIndex with enhanced attributes."""
         logger.info(f"Creating knowledge graph for {self.resource_title}")
         try:
+            # First create the enhanced Neo4j schema
+            self.create_enhanced_text_schema(sub_docs)
+            
             # Add resource metadata as a property to each document
             for doc in sub_docs:
                 doc.metadata["resource_id"] = self.kg_id
                 doc.metadata["resource_title"] = self.resource_title
             
-            # Try to create the knowledge graph
+            # Create the knowledge graph with enhanced extractors
             try:
                 index = PropertyGraphIndex.from_documents(
                     sub_docs,
@@ -169,6 +435,7 @@ class GRIKnowledgeGraphBuilder:
                     kg_extractors=[
                         ImplicitPathExtractor(),
                         SimpleLLMPathExtractor(),
+                        AttributeRelationshipExtractor(),  # Add custom extractor
                     ],
                     property_graph_store=self.graph_store,
                     show_progress=True,
@@ -176,10 +443,9 @@ class GRIKnowledgeGraphBuilder:
                 logger.info(f"Successfully created knowledge graph in Neo4j")
                 return index
             except Exception as e:
-                # If we get parameter error, try with different parameter names
+                # Handle potential version-specific parameter issues
                 if "unexpected keyword argument" in str(e).lower() or "unexpected config" in str(e).lower():
                     logger.warning(f"Error with standard parameters: {e}. Trying alternative parameters.")
-                    # Try with different parameter variations based on LlamaIndex version
                     try:
                         index = PropertyGraphIndex.from_documents(
                             sub_docs,
@@ -187,6 +453,7 @@ class GRIKnowledgeGraphBuilder:
                             extractors=[  # Some versions use 'extractors' instead of 'kg_extractors'
                                 ImplicitPathExtractor(),
                                 SimpleLLMPathExtractor(),
+                                AttributeRelationshipExtractor(),
                             ],
                             graph_store=self.graph_store,  # Some versions use 'graph_store' instead of 'property_graph_store'
                             show_progress=True,
@@ -202,7 +469,7 @@ class GRIKnowledgeGraphBuilder:
         except Exception as e:
             logger.error(f"Error creating knowledge graph: {e}")
             raise
-
+    
     def create_vector_index(self, sub_docs):
         """Creates a VectorStoreIndex for similarity-based retrieval."""
         logger.info("Creating vector index")
@@ -218,7 +485,7 @@ class GRIKnowledgeGraphBuilder:
         except Exception as e:
             logger.error(f"Error creating vector index: {e}")
             raise
-
+    
     def create_faiss_index(self, sub_docs):
         """Creates a FAISS index from document embeddings."""
         logger.info("Creating FAISS index")
@@ -246,7 +513,6 @@ class GRIKnowledgeGraphBuilder:
             logger.error(f"Error creating FAISS index: {e}")
             raise
     
-
     def create_bm25_index(self, sub_docs):
         """Creates a BM25 index for exact term matching."""
         logger.info("Creating BM25 index")
@@ -268,28 +534,31 @@ class GRIKnowledgeGraphBuilder:
         except Exception as e:
             logger.error(f"Error creating BM25 index: {e}")
             raise
-
-
+    
     def process_document(self):
-        """Full pipeline: parse, structure, insert into Neo4j, and create indices."""
+        """Full pipeline with enhanced entity-attribute processing."""
         logger.info(f"Starting knowledge graph creation process for {self.resource_title}")
         try:
             # Parse the PDF using the non-async wrapper
             docs = self.parse_pdf_with_new_loop()
             
-            # Split into smaller chunks
-            sub_docs = self.split_documents(docs)
+            # Split into semantic chunks
+            semantic_chunks = self.semantic_chunk_documents(docs)
+            
+            # Preprocess for entity-attribute relationships
+            processed_docs = self.preprocess_text_for_entity_attributes(semantic_chunks)
             
             # Create knowledge graph in Neo4j
-            self.create_knowledge_graph(sub_docs)
+            self.create_knowledge_graph(processed_docs)
             
             # Create vector index
-            self.create_vector_index(sub_docs)
+            self.create_vector_index(processed_docs)
             
             # Create FAISS index
-            self.create_faiss_index(sub_docs)
-
-            self.create_bm25_index(sub_docs)
+            self.create_faiss_index(processed_docs)
+            
+            # Create BM25 index
+            self.create_bm25_index(processed_docs)
             
             logger.info(f"Successfully created knowledge graph and indices for {self.resource_title}")
             
@@ -357,14 +626,9 @@ class GRIKnowledgeGraphManager:
     def close(self):
         """Close the Neo4j connection."""
         self.driver.close()
-        
+    
     def delete_knowledge_graph(self, resource_title):
-        """
-        Delete a knowledge graph and its associated indices when a resource is removed.
-        
-        Args:
-            resource_title (str): Title of the resource to be deleted
-        """
+        """Delete a knowledge graph and its associated indices when a resource is removed."""
         logger.info(f"Deleting knowledge graph for resource: {resource_title}")
         
         try:
@@ -373,38 +637,29 @@ class GRIKnowledgeGraphManager:
             
             # 1. Delete the Neo4j graph data
             with self.driver.session() as session:
-                # Try different approaches based on how the graph is structured
-                try:
-                    # First attempt: delete by resource_id property
-                    query = """
-                    MATCH (n)
-                    WHERE n.resource_id = $resource_id
-                    DETACH DELETE n
-                    """
-                    session.run(query, {"resource_id": kg_id})
-                    logger.info(f"Deleted Neo4j nodes with resource_id = {kg_id}")
-                except Exception as e1:
-                    logger.warning(f"First deletion approach failed: {e1}")
-                    try:
-                        # Second attempt: delete by resource_title property
-                        query = """
-                        MATCH (n)
-                        WHERE n.resource_title = $resource_title
-                        DETACH DELETE n
-                        """
-                        session.run(query, {"resource_title": resource_title})
-                        logger.info(f"Deleted Neo4j nodes with resource_title = {resource_title}")
-                    except Exception as e2:
-                        logger.warning(f"Second deletion approach failed: {e2}")
-                        # If all else fails, log the issue but continue with file deletion
-                        logger.error("Could not delete Neo4j data, but will continue with file cleanup")
+                # Delete by resource_id
+                query = """
+                MATCH (n)
+                WHERE n.resource_id = $resource_id
+                DETACH DELETE n
+                """
+                session.run(query, {"resource_id": kg_id})
+                logger.info(f"Deleted Neo4j nodes with resource_id = {kg_id}")
+                
+                # Also delete any entities/attributes/text segments related to this resource
+                query = """
+                MATCH (d:Document {resource_id: $resource_id})-[r*0..]-(connected)
+                DETACH DELETE d, connected
+                """
+                session.run(query, {"resource_id": kg_id})
             
             # 2. Delete the index files
             output_dir = "kg_indices"
             files_to_delete = [
                 os.path.join(output_dir, f"GRI_{kg_id}.faiss"),
                 os.path.join(output_dir, f"GRI_{kg_id}_vector_index.pkl"),
-                os.path.join(output_dir, f"GRI_{kg_id}_metadata.pkl")
+                os.path.join(output_dir, f"GRI_{kg_id}_metadata.pkl"),
+                os.path.join(output_dir, f"GRI_{kg_id}_bm25_index.pkl")
             ]
             
             for file_path in files_to_delete:
@@ -433,14 +688,7 @@ class GRIKnowledgeGraphManager:
             return False
     
     def process_csv_updates(self, csv_path, max_pdfs=None, sync_with_neo4j=True):
-        """
-        Process GRI resource updates from a CSV file.
-        
-        Args:
-            csv_path (str): Path to the CSV file containing GRI resources
-            max_pdfs (int, optional): Maximum number of PDFs to process
-            sync_with_neo4j (bool): Whether to sync KGs with Neo4j resource tracking
-        """
+        """Process GRI resource updates from a CSV file."""
         import pandas as pd
         
         logger.info(f"Processing updates from CSV: {csv_path}")
@@ -482,7 +730,7 @@ class GRIKnowledgeGraphManager:
                 
             logger.info(f"Found {len(df_with_downloads)} resources with downloaded PDFs")
             
-            # Process each PDF sequentially (instead of async) to avoid event loop issues
+            # Process each PDF
             results = []
             for _, row in df_with_downloads.iterrows():
                 title = row.get('File resource', '')
@@ -501,8 +749,6 @@ class GRIKnowledgeGraphManager:
                     )
                     
                     try:
-                        # Call the process_document method without awaiting it
-                        # It's been modified to handle its own async operations
                         result = kg_builder.process_document()
                         results.append(result)
                         logger.info(f"Completed processing PDF: {title}")
@@ -517,16 +763,9 @@ class GRIKnowledgeGraphManager:
         except Exception as e:
             logger.error(f"Error processing CSV updates: {e}")
             return False
-        
+    
     def create_knowledge_graph_for_pdf(self, pdf_path, title, category="GRIStandards"):
-        """
-        Create a knowledge graph for a single PDF file.
-        
-        Args:
-            pdf_path (str): Path to the PDF file
-            title (str): Title of the resource
-            category (str): Category of the resource
-        """
+        """Create a knowledge graph for a single PDF file."""
         logger.info(f"Creating knowledge graph for single PDF: {pdf_path}")
         
         try:
@@ -536,7 +775,6 @@ class GRIKnowledgeGraphManager:
                 category=category
             )
             
-            # Call the non-async version directly
             result = kg_builder.process_document()
             return result
         except Exception as e:
@@ -574,7 +812,7 @@ def main():
                 logger.info(f"Successfully deleted knowledge graph for {args.delete_resource}")
             else:
                 logger.error(f"Failed to delete knowledge graph for {args.delete_resource}")
-                
+
         elif args.csv:
             logger.info(f"Processing CSV file: {args.csv}")
             result = manager.process_csv_updates(
