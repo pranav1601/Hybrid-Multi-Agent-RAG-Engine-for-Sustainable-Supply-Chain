@@ -17,6 +17,12 @@ from llama_index.core import PropertyGraphIndex, VectorStoreIndex, Settings
 from llama_index.llms.openai import OpenAI
 from llama_index.embeddings.openai import OpenAIEmbedding
 from bm25_creator import BM25Index
+import time
+
+from llama_index.core import Settings
+
+# set your desired chunk size & overlap
+Settings.chunk_size = 4096
 
 # Load environment variables
 load_dotenv()
@@ -38,7 +44,7 @@ NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
 NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "password")
 
 # Initialize LLM and embedding models
-llm = OpenAI(model="gpt-4o")
+llm = OpenAI(model="gpt-3.5-turbo")
 embed_model = OpenAIEmbedding(model="text-embedding-3-small")
 Settings.llm = llm
 Settings.embed_model = embed_model
@@ -79,6 +85,10 @@ class AttributeRelationshipExtractor:
                     })
         
         return relationships
+
+    async def acall(self, documents):
+        """Async version of extract method."""
+        return self.extract(documents)
 
 
 class GRIKnowledgeGraphBuilder:
@@ -418,6 +428,7 @@ class GRIKnowledgeGraphBuilder:
     def create_knowledge_graph(self, sub_docs):
         """Creates a knowledge graph in Neo4j using PropertyGraphIndex with enhanced attributes."""
         logger.info(f"Creating knowledge graph for {self.resource_title}")
+
         try:
             # First create the enhanced Neo4j schema
             self.create_enhanced_text_schema(sub_docs)
@@ -767,7 +778,7 @@ class GRIKnowledgeGraphManager:
     def create_knowledge_graph_for_pdf(self, pdf_path, title, category="GRIStandards"):
         """Create a knowledge graph for a single PDF file."""
         logger.info(f"Creating knowledge graph for single PDF: {pdf_path}")
-        
+        time.sleep(2)
         try:
             kg_builder = GRIKnowledgeGraphBuilder(
                 pdf_path=pdf_path,
