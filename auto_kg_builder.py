@@ -6,18 +6,21 @@ import pickle
 import faiss
 import numpy as np
 import json
+import base64
 from datetime import datetime
 from neo4j import GraphDatabase
 from dotenv import load_dotenv
 from llama_cloud_services import LlamaParse
-from llama_index.core.schema import Document
+from llama_index.core.schema import Document, ImageDocument
 from llama_index.graph_stores.neo4j import Neo4jPGStore
 from llama_index.core.indices.property_graph import ImplicitPathExtractor, SimpleLLMPathExtractor
 from llama_index.core import PropertyGraphIndex, VectorStoreIndex, Settings
 from llama_index.llms.openai import OpenAI
 from llama_index.embeddings.openai import OpenAIEmbedding
+from llama_index.multi_modal_llms.openai import OpenAIMultiModal
 from bm25_creator import BM25Index
 import time
+import fitz  # PyMuPDF
 
 from llama_index.core import Settings
 
@@ -46,6 +49,7 @@ NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "password")
 # Initialize LLM and embedding models
 llm = OpenAI(model="gpt-3.5-turbo")
 embed_model = OpenAIEmbedding(model="text-embedding-3-small")
+vision_llm = OpenAIMultiModal(model="gpt-4o")
 Settings.llm = llm
 Settings.embed_model = embed_model
 
@@ -145,21 +149,104 @@ class GRIKnowledgeGraphBuilder:
         try:
             logger.info(f"Parsing PDF: {self.pdf_path}")
             
-            async def _parse_pdf():
-                parser = LlamaParse(result_type="markdown")
-                return await parser.aload_data([self.pdf_path])
-            
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
+            # Check if there's a running event loop
             try:
-                result = loop.run_until_complete(_parse_pdf())
-                logger.info(f"Successfully parsed PDF into {len(result)} documents")
-                return result
-            finally:
-                loop.close()
+                loop = asyncio.get_event_loop()
+                if loop.is_running():
+                    # If we're in a running event loop, use run_coroutine_threadsafe
+                    import concurrent.futures
+                    with concurrent.futures.ThreadPoolExecutor() as executor:
+                        future = executor.submit(self._parse_in_thread)
+                        return future.result()
+                else:
+                    # No running event loop, create a new one
+                    return self._run_in_new_loop()
+            except RuntimeError:
+                # No event loop exists, create a new one
+                return self._run_in_new_loop()
+                
         except Exception as e:
             logger.error(f"Error parsing PDF: {e}")
             raise
+            
+    def _parse_in_thread(self):
+        """Run parsing in a separate thread with its own event loop"""
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            return loop.run_until_complete(self._parse_pdf())
+        finally:
+            loop.close()
+
+    def _run_in_new_loop(self):
+        """Create a new event loop to run the parsing"""
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            return loop.run_until_complete(self._parse_pdf())
+        finally:
+            loop.close()
+            
+    async def _parse_pdf(self):
+        """Async function to parse the PDF"""
+        parser = LlamaParse(result_type="markdown")
+        return await parser.aload_data([self.pdf_path])
+
+    def process_visual_pages(self):
+        """Simple visual page processing"""
+        visual_docs = []
+        
+        try:
+            # Detect pages with visual content
+            doc = fitz.open(self.pdf_path)
+            visual_pages = set()
+            
+            for page_index in range(len(doc)):
+                page = doc[page_index]
+                graph_rects = page.cluster_drawings()
+                if graph_rects:
+                    visual_pages.add(page_index)
+            
+            logger.info(f"Found {len(visual_pages)} pages with visual content")
+            
+            # Analyze each visual page
+            for page_num in visual_pages:
+                page = doc[page_num]
+                # Convert page to image
+                pix = page.get_pixmap(matrix=fitz.Matrix(2, 2))
+                img_data = pix.tobytes("png")
+                img_base64 = base64.b64encode(img_data).decode('utf-8')
+                
+                # Analyze with vision model
+                prompt = f"Analyze this page. Extract information from any charts, graphs, or visual elements. Along with the analysis summarize the information in the charts, graphs, or visual elements as well."
+                
+                from llama_index.core.schema import ImageDocument
+                image_doc = ImageDocument(image=img_base64)
+                
+                response = vision_llm.complete(
+                    prompt=prompt,
+                    image_documents=[image_doc]
+                )
+                
+                # Create document from analysis
+                visual_doc = Document(
+                    text=f"Visual Analysis of Page {page_num + 1}: {response.text}",
+                    metadata={
+                        "page_number": page_num + 1,
+                        "resource_title": self.resource_title,
+                        "category": self.category,
+                        "content_type": "visual_analysis"
+                    }
+                )
+                visual_docs.append(visual_doc)
+            
+            doc.close()
+            logger.info(f"Processed {len(visual_docs)} visual pages")
+            
+        except Exception as e:
+            logger.error(f"Error processing visual pages: {e}")
+        
+        return visual_docs
     
     def semantic_chunk_documents(self, docs):
         """Split documents into meaningful semantic units that preserve entity-attribute relationships."""
@@ -547,17 +634,24 @@ class GRIKnowledgeGraphBuilder:
             raise
     
     def process_document(self):
-        """Full pipeline with enhanced entity-attribute processing."""
+        """Full pipeline with enhanced entity-attribute processing and visual analysis."""
         logger.info(f"Starting knowledge graph creation process for {self.resource_title}")
         try:
             # Parse the PDF using the non-async wrapper
             docs = self.parse_pdf_with_new_loop()
             
+            # Process visual pages
+            visual_docs = self.process_visual_pages()
+            
             # Split into semantic chunks
             semantic_chunks = self.semantic_chunk_documents(docs)
             
+            # Combine text and visual documents
+            all_docs = semantic_chunks + visual_docs
+            logger.info(f"Total documents: {len(all_docs)} (Text: {len(semantic_chunks)}, Visual: {len(visual_docs)})")
+            
             # Preprocess for entity-attribute relationships
-            processed_docs = self.preprocess_text_for_entity_attributes(semantic_chunks)
+            processed_docs = self.preprocess_text_for_entity_attributes(all_docs)
             
             # Create knowledge graph in Neo4j
             self.create_knowledge_graph(processed_docs)
