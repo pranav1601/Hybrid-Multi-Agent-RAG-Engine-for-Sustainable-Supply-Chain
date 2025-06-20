@@ -1,15 +1,5 @@
 # GRI Knowledge Graph System Documentation
 
-## Table of Contents
-1. [Overview](#overview)
-2. [System Architecture](#system-architecture)
-3. [Installation Guide](#installation-guide)
-4. [Component Details](#component-details)
-5. [Usage Guide](#usage-guide)
-6. [API Reference](#api-reference)
-7. [Workflow Examples](#workflow-examples)
-8. [Troubleshooting](#troubleshooting)
-9. [Technical Details](#technical-details)
 
 ## Overview
 
