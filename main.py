@@ -1,12 +1,8 @@
 import logging
-from fastapi import FastAPI, HTTPException
-from fastapi import FastAPI, HTTPException
 import os
-from gri3 import scrape_gri_resource_table_and_download
-from griDataChecker import GRIDataChecker
-from auto_kg_builder import GRIKnowledgeGraphBuilder, GRIKnowledgeGraphManager
-from load_kg import load_all_knowledge_graphs
-from financial_agent import FinancialAgent, financial_agent
+import subprocess
+from fastapi import FastAPI, HTTPException
+from financial_agent import financial_agent
 
 # Set up logging
 logging.basicConfig(
@@ -71,6 +67,150 @@ async def query(user_query: str):
         logger.error(f"Error processing query: {e}")
         raise HTTPException(status_code=500, detail=f"Error processing query: {str(e)}")
 
+@app.post("/scrape")
+async def scrape_gri(max_downloads: int = 5):
+    """Endpoint to scrape GRI resources"""
+    try:
+        logger.info(f"Starting GRI scraping with max_downloads={max_downloads}")
+        
+        # Import and run the scraper
+        import gri3
+        success = gri3.scrape_gri_resource_table_and_download(max_downloads=max_downloads)
+        
+        if success:
+            # Find the generated CSV file
+            import glob
+            csv_files = glob.glob("gri_resources_*.csv")
+            if csv_files:
+                latest_csv = max(csv_files, key=os.path.getctime)
+                return {"status": "success", "csv_path": latest_csv}
+            else:
+                raise HTTPException(status_code=500, detail="Scraping completed but no CSV file found")
+        else:
+            raise HTTPException(status_code=500, detail="Scraping failed")
+            
+    except Exception as e:
+        logger.error(f"Error in scraping: {e}")
+        raise HTTPException(status_code=500, detail=f"Scraping error: {str(e)}")
+
+@app.post("/update-neo4j")
+async def update_neo4j(csv_path: str, neo4j_password: str, initialize: bool = False):
+    """Endpoint to update Neo4j database"""
+    try:
+        logger.info(f"Updating Neo4j with CSV: {csv_path}")
+        
+        if not os.path.exists(csv_path):
+            raise HTTPException(status_code=400, detail=f"CSV file not found: {csv_path}")
+        
+        # Run the GRI data checker
+        cmd = [
+            "python", "initialize_script.py",
+            "--password", neo4j_password,
+            "--csv", csv_path
+        ]
+        
+        if initialize:
+            cmd.append("--init")
+            
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        
+        if result.returncode == 0:
+            return {"status": "success", "message": "Neo4j updated successfully"}
+        else:
+            raise HTTPException(status_code=500, detail=f"Neo4j update failed: {result.stderr}")
+            
+    except Exception as e:
+        logger.error(f"Error updating Neo4j: {e}")
+        print(e)
+        raise HTTPException(status_code=500, detail=f"Neo4j update error: {str(e)}")
+
+@app.post("/build-kg")
+async def build_knowledge_graphs(csv_path: str, max_pdfs: int = 5):
+    """Endpoint to build knowledge graphs with better error handling"""
+    try:
+        logger.info(f"Building knowledge graphs from {csv_path} with max_pdfs={max_pdfs}")
+        
+        if not os.path.exists(csv_path):
+            raise HTTPException(status_code=400, detail=f"CSV file not found: {csv_path}")
+        
+        # Import and run the KG builder
+        from auto_kg_builder import GRIKnowledgeGraphManager
+        
+        manager = GRIKnowledgeGraphManager()
+        try:
+            results = manager.process_csv_updates(csv_path, max_pdfs=max_pdfs)
+            logger.info(f"KG building completed: {results}")
+            return {"success": True, "message": "Knowledge graphs built successfully", "results": results}
+        except Exception as kg_error:
+            logger.error(f"KG building failed: {kg_error}")
+            logger.error(f"KG building traceback:", exc_info=True)
+            raise HTTPException(status_code=500, detail=f"KG building failed: {str(kg_error)}")
+        finally:
+            manager.close()
+            
+    except HTTPException:
+        raise  # Re-raise HTTP exceptions
+    except Exception as e:
+        logger.error(f"Unexpected error in build-kg endpoint: {e}")
+        logger.error(f"Full traceback:", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Unexpected error: {str(e)}")
+
+@app.post("/reload-agent")
+async def reload_agent():
+    """Endpoint to reload the financial agent with new knowledge graphs"""
+    try:
+        logger.info("Reloading financial agent with new knowledge graphs")
+        
+        # Reload the knowledge graphs
+        from load_kg import load_all_knowledge_graphs
+        new_kgs = load_all_knowledge_graphs()
+        
+        if new_kgs:
+            # Update the global financial agent
+            global financial_agent
+            from financial_agent import FinancialAgent
+            financial_agent = FinancialAgent(new_kgs)
+            
+            return {
+                "status": "success", 
+                "message": f"Agent reloaded with {len(new_kgs)} knowledge graphs"
+            }
+        else:
+            raise HTTPException(status_code=500, detail="No knowledge graphs found to load")
+            
+    except Exception as e:
+        logger.error(f"Error reloading agent: {e}")
+        raise HTTPException(status_code=500, detail=f"Agent reload error: {str(e)}")
+
+@app.get("/test-neo4j")
+async def test_neo4j():
+    """Test Neo4j connection"""
+    try:
+        from neo4j import GraphDatabase
+        
+        # Test connection
+        driver = GraphDatabase.driver(
+            "bolt://neo4j:7687", 
+            auth=("neo4j", "impactedge")
+        )
+        
+        with driver.session() as session:
+            result = session.run("RETURN 'Hello Neo4j!' as message")
+            record = result.single()
+            message = record["message"] if record else "No response"
+        
+        driver.close()
+        
+        return {
+            "neo4j_status": "✅ Connected",
+            "message": message
+        }
+    except Exception as e:
+        return {
+            "neo4j_status": "❌ Error",
+            "error": str(e)
+        }
+
 # Add a debug endpoint
 @app.get("/debug")
 async def debug():
@@ -101,104 +241,3 @@ async def debug():
         debug_info["kg_indices_dir_exists"] = False
     
     return {"debug_info": debug_info}
-
-@app.post("/scrape")
-async def scrape_resources(max_downloads: int = 5):
-    """Scrape GRI resources and return CSV path"""
-    try:
-        csv_path = scrape_gri_resource_table_and_download(max_downloads)
-        if csv_path:
-            return {"success": True, "csv_path": csv_path}
-        else:
-            raise HTTPException(status_code=500, detail="Scraping failed")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-@app.post("/update-neo4j")
-async def update_neo4j(csv_path: str, neo4j_password: str, initialize: bool = False):
-    """Update Neo4j database with data from CSV"""
-    neo4j_uri = "bolt://localhost:7687"
-    neo4j_user = "neo4j"
-    
-    try:
-        checker = GRIDataChecker(neo4j_uri, neo4j_user, neo4j_password)
-        if initialize:
-            checker.load_data(csv_path)
-        else:
-            stats = checker.check_for_updates(csv_path)
-        checker.close()
-        return {"success": True}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-@app.post("/build-kg")
-async def build_knowledge_graph(csv_path: str, max_pdfs: int = None):
-    """Build knowledge graphs from CSV data"""
-    try:
-        # Run in a thread to avoid event loop issues
-        import concurrent.futures
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            future = executor.submit(
-                _run_kg_builder, csv_path, max_pdfs
-            )
-            results = future.result()
-        
-        return {"success": True, "processed": len(results) if results else 0}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-def _run_kg_builder(csv_path, max_pdfs):
-    """Run KG builder in a separate thread"""
-    manager = GRIKnowledgeGraphManager()
-    try:
-        results = manager.process_csv_updates(csv_path, max_pdfs=max_pdfs)
-        return results
-    finally:
-        manager.close()
-
-@app.post("/build-single-kg")
-async def build_single_kg(pdf_path: str, title: str, category: str = "GRIStandards"):
-    """Build knowledge graph for a single PDF"""
-    try:
-        # Run in a thread to avoid event loop issues
-        import concurrent.futures
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            future = executor.submit(
-                _run_single_kg_builder, pdf_path, title, category
-            )
-            result = future.result()
-        
-        return {"success": result}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-def _run_single_kg_builder(pdf_path, title, category):
-    """Run single KG builder in a separate thread"""
-    manager = GRIKnowledgeGraphManager()
-    try:
-        result = manager.create_knowledge_graph_for_pdf(pdf_path, title, category)
-        return result
-    finally:
-        manager.close()
-
-@app.post("/reload-agent")
-async def reload_agent():
-    """Reload knowledge graphs and reinitialize the agent"""
-    try:
-        global financial_agent
-        knowledge_graphs = load_all_knowledge_graphs()
-        financial_agent = FinancialAgent(knowledge_graphs)
-        return {"success": True, "loaded_kgs": len(knowledge_graphs)}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-@app.delete("/delete-kg/{resource_title}")
-async def delete_knowledge_graph(resource_title: str):
-    """Delete a knowledge graph by resource title"""
-    try:
-        manager = GRIKnowledgeGraphManager()
-        result = manager.delete_knowledge_graph(resource_title)
-        manager.close()
-        return {"success": result}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))

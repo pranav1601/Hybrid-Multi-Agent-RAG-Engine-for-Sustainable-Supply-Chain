@@ -1,0 +1,36 @@
+version: '3.8'
+
+services:
+  neo4j:
+    image: neo4j:5.15.0
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    environment:
+      - NEO4J_AUTH=neo4j/impactedge
+      - NEO4J_PLUGINS=["apoc"]
+      - NEO4J_dbms_security_procedures_unrestricted=apoc.*
+      - NEO4J_dbms_memory_heap_initial__size=1G
+      - NEO4J_dbms_memory_heap_max__size=2G
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+      - neo4j_plugins:/plugins
+
+  app:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./kg_indices:/app/kg_indices
+      - ./logs:/app/logs
+      - ./downloads:/app/downloads
+    depends_on:
+      - neo4j
+    env_file:
+      - .env
+
+volumes:
+  neo4j_data:
+  neo4j_logs:
+  neo4j_plugins:

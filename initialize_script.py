@@ -3,7 +3,7 @@ from griDataChecker import GRIDataChecker
 
 def main():
     parser = argparse.ArgumentParser(description='Check for PDF updates in GRI Standards')
-    parser.add_argument('--uri', default='neo4j://localhost:7687', help='Neo4j URI')
+    parser.add_argument('--uri', default='bolt://neo4j:7687', help='Neo4j URI')
     parser.add_argument('--username', default='neo4j', help='Neo4j username')
     parser.add_argument('--password', required=True, help='Neo4j password')
     parser.add_argument('--csv', required=True, help='Path to new CSV file')

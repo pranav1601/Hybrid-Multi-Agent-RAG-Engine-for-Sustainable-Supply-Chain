@@ -208,7 +208,7 @@ class GRIDataChecker:
 # Example usage
 if __name__ == "__main__":
     # Connection details
-    URI = "neo4j://localhost:7687"
+    URI = "neo4j://neo4j:7687"
     USERNAME = "neo4j"
     PASSWORD = "password"  # Replace with your password
     
