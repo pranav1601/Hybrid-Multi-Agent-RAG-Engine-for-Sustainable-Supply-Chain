@@ -61,7 +61,7 @@ Edit `.env` with your credentials:
 ```env
 OPENAI_API_KEY=your_openai_api_key
 LLAMA_CLOUD_API_KEY=your_llama_cloud_api_key
-NEO4J_URIbolt://neo4j:7687
+NEO4J_URI=bolt://neo4j:7687
 NEO4J_USER=neo4j
 NEO4J_PASSWORD=your_neo4j_password
 ```
