@@ -1,9 +1,8 @@
-# GRI Knowledge Graph System Documentation
-
+# Hybrid Multi-Agent RAG Engine for Sustainable Supply Chains
 
 ## Overview
 
-The GRI Knowledge Graph System is an end-to-end pipeline for automatically scraping, processing, and querying Global Reporting Initiative (GRI) sustainability reporting standards. It combines knowledge graph technology with advanced information retrieval techniques to provide intelligent access to sustainability reporting documentation.
+This engine collects and indexes Global Reporting Initiative (GRI) sustainability reporting standards. It combines knowledge graph traversal with vector and keyword search to answer questions about the standards.
 
 ### Key Features
 - **Automated Web Scraping**: Downloads GRI resources from official website
