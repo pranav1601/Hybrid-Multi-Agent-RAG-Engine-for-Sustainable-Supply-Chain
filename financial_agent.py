@@ -28,9 +28,9 @@ logger = logging.getLogger()
 load_dotenv()
 
 # Neo4j Credentials
-NEO4J_URI = "bolt://neo4j:7687"
-NEO4J_USER = "neo4j"
-NEO4J_PASSWORD = "impactedge"
+NEO4J_URI = os.getenv("NEO4J_URI") or "bolt://neo4j:7687"
+NEO4J_USER = os.getenv("NEO4J_USER") or "neo4j"
+NEO4J_PASSWORD = os.environ["NEO4J_PASSWORD"]
 
 def load_vector_index(filename):
     """Loads a stored vector index from a pickle file."""

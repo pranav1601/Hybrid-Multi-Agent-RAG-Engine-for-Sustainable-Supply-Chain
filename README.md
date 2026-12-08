@@ -1,123 +1,47 @@
 # Hybrid Multi-Agent RAG Engine for Sustainable Supply Chains
 
-## Overview
+Athene helps users query Global Reporting Initiative (GRI) publications in natural language. Its current implementation uses one query agent, `FinancialAgent`. For each question, the agent selects a document knowledge graph, retrieves evidence using the available BM25, FAISS, LlamaIndex vector and Neo4j graph searches, and asks an LLM to synthesize an answer.
 
-This engine collects and indexes Global Reporting Initiative (GRI) sustainability reporting standards. It combines knowledge graph traversal with vector and keyword search to answer questions about the standards.
+## Run locally with Docker Compose
 
-### Key Features
-- **Automated Web Scraping**: Downloads GRI resources from official website
-- **Change Detection**: Identifies new and updated documents
-- **Knowledge Graph Generation**: Creates searchable knowledge graphs from PDFs
-- **Hybrid Search**: Combines vector search, FAISS, BM25, and graph traversal
-- **REST API**: FastAPI-based service for programmatic access
-- **Workflow Automation**: Complete pipeline orchestration
+From the repository root, configure the app’s `.env` with `OPENAI_API_KEY` for embeddings and answer generation and `LLAMA_CLOUD_API_KEY` for PDF parsing. Set `NEO4J_URI=bolt://neo4j:7687` and `NEO4J_USER=neo4j`. Set `NEO4J_PASSWORD` to a private password. Compose uses it to initialize a fresh Neo4j database. For an existing database, use its current password or change it in Neo4j first.
 
-## System Architecture
+Git ignores the local `.env` file. Docker excludes it and Git history from the build context. Compose supplies the app’s credentials at runtime.
 
-```
-[GRI Website] 
-     ↓
-[Selenium Scraper (gri3.py)]
-     ↓
-[CSV with Resource Metadata]
-     ↓
-[Data Checker (griDatachecker.py)] → [Neo4j Database]
-     ↓
-[PDF Files] → [LlamaParse] → [Document Chunks]
-     ↓
-[Knowledge Graph Builder (auto_kg_builder.py)]
-     ↓
-[Vector Index] [FAISS Index] [BM25 Index] [Neo4j Graph]
-     ↓
-[Financial Agent (financial_agent.py)]
-     ↓
-[FastAPI Service (main.py)]
+```sh
+docker compose up --build
 ```
 
-![system architecture flow](/flowcharts/system_architecture.png)
+Open the [FastAPI interactive docs](http://localhost:8000/docs) to run the steps below. The [Neo4j Browser](http://localhost:7474) lets you inspect the graph. To stop the services, run `docker compose down`.
 
-![data flow](/flowcharts/data_flow.png)
+## Index publications and ask a question
 
-## Installation Guide
+The API accepts these inputs as query parameters. Paths refer to the app container’s filesystem.
 
+| Step | Request | Inputs and result |
+| --- | --- | --- |
+| 1 | `POST /scrape` | Set `max_downloads` (default 5). The Selenium scraper downloads GRI resources and returns a metadata file path in `csv_path`. |
+| 2 | `POST /update-neo4j` | Supply that `csv_path` and `neo4j_password`. Use `initialize=true` on the first import. Subsequent runs check for new and updated resources. |
+| 3 | `POST /build-kg` | Supply the same `csv_path` and optionally `max_pdfs` (default 5). Inspect `results` for document processing outcomes. |
+| 4 | `POST /reload-agent` | Load the built indices into the running query agent. |
+| 5 | `GET /list_kgs` | Check which document graphs the agent loaded and whether vector and FAISS indices are available. |
+| 6 | `GET /query` | Supply a question in `user_query`. The synthesized answer is in `response.best_response`. |
 
-Follow the steps below to install and run the project using Docker and Docker Compose.
+For example, after indexing a publication on supplier assessment, run
 
----
-
-#### Clone the Repository
-
-`
-git clone https://github.com/your-username/llm-kg-builder.git
-cd llm-kg-builder
-`
-
----
-
-#### .env File
-
-Edit `.env` with your credentials:
-```env
-OPENAI_API_KEY=your_openai_api_key
-LLAMA_CLOUD_API_KEY=your_llama_cloud_api_key
-NEO4J_URI=bolt://neo4j:7687
-NEO4J_USER=neo4j
-NEO4J_PASSWORD=your_neo4j_password
+```sh
+curl --get http://localhost:8000/query \
+  --data-urlencode 'user_query=What supplier assessment disclosures does this standard describe?'
 ```
 
----
+## Where to find the implementation
 
-#### Build and Run the Containers
-
-```bash
-docker-compose up --build
-```
-
-This will:
-
-* Build the FastAPI app container
-* Start a Neo4j instance with APOC plugin support
-* Mount local directories for logs, indices, and downloads
-
----
-
-#### Access the Services
-
-* **Neo4j Browser**: [http://localhost:7474](http://localhost:7474)
-
-  * Username: `neo4j`
-  * Password: password you have give in .env
-
-* **FastAPI Swagger UI**: [http://localhost:8000/docs](http://localhost:8000/docs)
-
-  * Upload files, trigger parsing, and query the knowledge graph
-
----
-
-#### To Stop the Containers
-
-```bash
-docker-compose down
-```
-
-
-
-## Component Details
-
-| File | Description |
-|------|-------------|
-| `main.py` | Entrypoint for the FastAPI app that exposes routes for uploading files, triggering parsing, and querying the KG. |
-| `initialize_script.py` | Sets up initial environment structure, prepares directories, and potentially initializes Neo4j schemas or system state. |
-| `integration_script.py` | High-level integration runner that orchestrates the full pipeline: parse document → extract triples → load to Neo4j. |
-| `integration_workflow.py` | Modular workflow version of `integration_script.py`, meant to be more reusable and composable. |
-| `llmparse_to_kg.py` | Converts LLM-parsed content into structured triples (subject, predicate, object) for Knowledge Graph loading. |
-| `pdf_image_kg_builder.py` | Specialized script for parsing PDF documents that contain visual data or embedded images, converting them into KGs. |
-| `auto_kg_builder.py` | Automates document parsing and KG creation by chaining the PDF reader, LLM extractor, and graph builder. |
-| `load_kg.py` | Loads extracted triples into the Neo4j graph database using the Neo4j Python driver and Cypher queries. |
-| `bm25_creator.py` | Builds a BM25-based retrieval index for document/query matching using extracted knowledge from documents. |
-| `financial_agent.py` | A querying agent (possibly LLM-driven) for interacting with the financial-specific KG using natural language questions. |
-| `gri3.py` | Domain-specific KG builder tailored to GRI (Global Reporting Initiative) data sources or structure. |
-| `griDataChecker.py` | Validates or inspects GRI-related documents or graph data, ensuring compliance or structural integrity. |
-| `Dockerfile` | Defines the build process for your application container including dependencies and startup commands. |
-| `docker-compose.yml` | Manages both the FastAPI app and the Neo4j database as services with proper networking and volume mappings. |
-| `requirements.txt` | Lists all required Python dependencies for the project including LlamaIndex, Neo4j driver, FastAPI, and retrieval tools. |
+| File | Role |
+| --- | --- |
+| [gri3.py](gri3.py) | Scrapes GRI resource metadata and downloads documents. |
+| [griDataChecker.py](griDataChecker.py) | Compares resource metadata with Neo4j records. |
+| [auto_kg_builder.py](auto_kg_builder.py) | Processes PDFs and manages document graphs and retrieval indices. |
+| [load_kg.py](load_kg.py) | Loads stored knowledge graphs and associated indices. |
+| [financial_agent.py](financial_agent.py) | Selects a graph, retrieves evidence and generates the answer. |
+| [main.py](main.py) | Exposes ingestion, reload and query operations through FastAPI. |
+| [integration_workflow.py](integration_workflow.py) | Runs scraping, metadata updates and graph building from the command line. |

@@ -190,8 +190,8 @@ async def test_neo4j():
         
         # Test connection
         driver = GraphDatabase.driver(
-            "bolt://neo4j:7687", 
-            auth=("neo4j", "impactedge")
+            os.getenv("NEO4J_URI") or "bolt://neo4j:7687",
+            auth=(os.getenv("NEO4J_USER") or "neo4j", os.environ["NEO4J_PASSWORD"])
         )
         
         with driver.session() as session:
